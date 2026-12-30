@@ -9,7 +9,7 @@ export function getUrlForOptions(options: Options, currentParams: URLSearchParam
   const forPlaywright = currentParams.has('forPlaywright');
 
   const nextParams = new URLSearchParams();
-  if (trialNames) nextParams.set('trailNames', trialNames);
+  if (trialNames) nextParams.set('trialNames', trialNames);
   if (forPlaywright) nextParams.set('forPlaywright', '');
 
   allOptionNames.forEach((name) => {

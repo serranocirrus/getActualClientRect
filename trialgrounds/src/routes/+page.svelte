@@ -12,9 +12,11 @@
 
   $: matchOnce = $options.matchOnce;
 
-  $: trials = getCurrentTrials(data.trialNames);
-  function getCurrentTrials(trialNames: string[]): Trial[] {
-    return trialNames.length ? getTrials(trialNames) : allTrials;
+  // binding trial components below invalidates data, so go through a string to avoid creating new trials in a loop
+  $: joinedTrialNames = data.trialNames.join(',');
+  $: trials = getCurrentTrials(joinedTrialNames);
+  function getCurrentTrials(joinedNames: string): Trial[] {
+    return joinedNames ? getTrials(joinedNames.split(',')) : allTrials;
   }
 
   let trialsLoaded = false;
