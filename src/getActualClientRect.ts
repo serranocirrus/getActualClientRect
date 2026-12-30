@@ -33,9 +33,13 @@ export type ACROptions = {
   useTransformOrigin?: string;
 };
 
+type Shift = { x: number; y: number };
+
 type ElementInfo = {
   element: HTMLElement;
   inlineTransform: string;
+  // translation applied while transforms are disabled, see calculateShifts
+  shift: Shift;
   directOffset?: DOMRect;
   computedStyle: CSSStyleDeclaration;
 };
@@ -69,7 +73,7 @@ export function getActualClientRect(element: HTMLElement, options?: ACROptions):
   element.style.transformOrigin = inlineTransformOrigin;
 
   const elementInfos = disableAllTransforms(element);
-  const basis = element.getBoundingClientRect();
+  const basis = getUnshiftedBasis(element, elementInfos);
   calculateDirectOffsets(elementInfos);
   enableAllTransforms(elementInfos);
 
@@ -194,26 +198,104 @@ function doesParentPreserve3d(parentInfo: ElementInfo | undefined): boolean {
 }
 
 // for element and all ancestors, records inline transform value into an ElementInfo
-// then disables existing transforms by setting to identity matrix
+// then disables existing transforms by setting to identity matrix (plus a shift, see calculateShifts)
 function disableAllTransforms(element: HTMLElement): ElementInfo[] {
   let currentElement: HTMLElement | null = element;
   const elementInfos: ElementInfo[] = [];
 
   do {
-    const computedStyle = getComputedStyle(currentElement);
     elementInfos.push({
       element: currentElement,
       inlineTransform: currentElement.style.transform,
-      computedStyle,
+      shift: { x: 0, y: 0 },
+      computedStyle: getComputedStyle(currentElement),
     });
-    const hasTransform = computedStyle.transform !== 'none';
-    if (hasTransform) {
-      currentElement.style.transform = 'matrix(1, 0, 0, 1, 0, 0)';
-    }
     currentElement = currentElement.parentElement;
   } while (currentElement);
 
+  // computed styles are live, so find the transformed elements before changing any of them
+  const transformedInfos = elementInfos.filter((info) => info.computedStyle.transform !== 'none');
+  calculateShifts(elementInfos, new Set(transformedInfos));
+
+  const shiftedInfos = transformedInfos.filter(({ shift }) => shift.x || shift.y);
+  if (!shiftedInfos.length) {
+    transformedInfos.forEach((info) => overrideTransform(info, 1));
+    return elementInfos;
+  }
+
+  // an inline transform doesn't always move the element by the same amount, e.g. when it's zoomed or overridden by
+  // an !important rule, so measure the actual shift. doubling the shift keeps the scrollable area large
+  // enough during both measurements
+  transformedInfos.forEach((info) => overrideTransform(info, 2));
+  const doubledOffsets = shiftedInfos.map((info) => getOffsetFromDirectParent(info.element));
+  shiftedInfos.forEach((info) => overrideTransform(info, 1));
+  const offsets = shiftedInfos.map((info) => getOffsetFromDirectParent(info.element));
+  shiftedInfos.forEach((info, i) => {
+    info.shift = {
+      x: doubledOffsets[i].x - offsets[i].x,
+      y: doubledOffsets[i].y - offsets[i].y,
+    };
+  });
+
   return elementInfos;
+}
+
+function overrideTransform({ element, shift }: ElementInfo, shiftScale: number): void {
+  const x = shift.x * shiftScale;
+  const y = shift.y * shiftScale;
+  element.style.transform = `matrix(1, 0, 0, 1, ${x}, ${y})`;
+}
+
+// transforms can extend the scrollable area of a scroll container. if that area shrinks while transforms are disabled,
+// the browser clamps the scroll position, which moves the page and invalidates the measurements.
+// to keep the area large enough, the outermost transformed element in each scrolled container is shifted in the
+// direction of the scroll. everything inside that element moves with it, so the shift is easy to subtract afterward
+function calculateShifts(elementInfos: ElementInfo[], transformedInfos: Set<ElementInfo>): void {
+  const root = document.documentElement;
+  let shift = getShiftForScroll(window.scrollX, window.scrollY, root);
+
+  for (let i = elementInfos.length - 1; i >= 0; i--) {
+    const info = elementInfos[i];
+
+    if (transformedInfos.has(info) && !canTransitionTransform(info)) {
+      info.shift = shift;
+      shift = { x: 0, y: 0 };
+    }
+
+    if (doesElementClipOverflow(info, elementInfos[i + 1])) {
+      const { scrollLeft, scrollTop } = info.element;
+      shift = getShiftForScroll(scrollLeft, scrollTop, info.element);
+    }
+  }
+}
+
+// shifting an element with a transition could visibly animate it from the shifted position
+function canTransitionTransform({ computedStyle }: ElementInfo): boolean {
+  const { transitionProperty, transitionDuration } = computedStyle;
+  return (
+    transitionProperty.split(', ').some((name) => name === 'all' || name === 'transform') &&
+    transitionDuration.split(', ').some((duration) => parseFloat(duration) > 0)
+  );
+}
+
+// scroll positions are negative when content overflows toward the left or top, e.g. in rtl containers
+function getShiftForScroll(scrollX: number, scrollY: number, scroller: HTMLElement): Shift {
+  return {
+    x: scrollX ? Math.sign(scrollX) * scroller.scrollWidth : 0,
+    y: scrollY ? Math.sign(scrollY) * scroller.scrollHeight : 0,
+  };
+}
+
+function doesElementClipOverflow(info: ElementInfo, parentInfo: ElementInfo | undefined): boolean {
+  // the viewport uses the root's overflow, or the body's if the root's is visible
+  if (info.element === document.documentElement) {
+    return false;
+  }
+  if (info.element === document.body && parentInfo?.computedStyle.overflow === 'visible') {
+    return false;
+  }
+
+  return info.computedStyle.overflow !== 'visible';
 }
 
 function enableAllTransforms(elementInfos: ElementInfo[]): void {
@@ -222,10 +304,22 @@ function enableAllTransforms(elementInfos: ElementInfo[]): void {
   });
 }
 
+// assumes element and all ancestors have transforms disabled
+function getUnshiftedBasis(element: HTMLElement, elementInfos: ElementInfo[]): DOMRect {
+  const basis = element.getBoundingClientRect();
+  elementInfos.forEach(({ shift }) => {
+    basis.x -= shift.x;
+    basis.y -= shift.y;
+  });
+  return basis;
+}
+
 // assumes elements have transforms disabled
 function calculateDirectOffsets(elementInfos: ElementInfo[]): void {
   elementInfos.forEach((info) => {
     info.directOffset = getOffsetFromDirectParent(info.element);
+    info.directOffset.x -= info.shift.x;
+    info.directOffset.y -= info.shift.y;
   });
 }
 
